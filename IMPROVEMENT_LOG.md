@@ -320,3 +320,72 @@ Colab 服务端确认 3 台高内存 CPU。分配前后余额为 190.94 与 189.
 | [smart-buildings-hot-loop-full-nov14.ipynb](smart-buildings-hot-loop-full-nov14.ipynb) | `7d2e08ac7d4a77863f05883159107087f60339934123ca5fb098f28b2ff7c1c0` |
 
 两个文件的 Cell 2 均与独立策略逐字节相同，SHA-256 为 `37f96c2dc920e155c2245e99361f5a6a4b17318a579df9f54be66caaab23bfd8`。Cell 3 的提交类均继承 `NeuralEnsembleMpcPolicy`，两格均已通过 AST 校验。原提交本的自动备份为 [smart-buildings-hot-loop-full-nov14.20261205_215145.bak.ipynb](notebook_backups/smart-buildings-hot-loop-full-nov14.20261205_215145.bak.ipynb)，SHA-256 为 `a6e9c78d37c7ddcf32d41bdc9a9423ec72e0b252de0a2195b0c3157e4bdb3fa4`。[注入核验](results/energy_balanced_v6_verification/notebook_sync.json)
+
+---
+
+## 10. Fast v6 运行时加速与 Kaggle 超时修复（Task 013）
+
+### 10.1 Kaggle 超时根因与五项加速改造
+
+初版 v6（Task 012）在 Kaggle 提交环境中触发运行超时。Colab 大建筑剖析（[v6_fast_benchmark](results/v6_fast_benchmark)）定位到五大瓶颈：① Kaggle 预导入 `numpy` 后 OpenBLAS 默认开多线程，小矩阵 GEMM 线程同步开销放大 5–10 倍；② 占用时段每步执行冗余的 `_pulse` 单步前瞻；③ 3 成员神经集成按成员循环对非连续切片做前向；④ `_native_action` 重复构造数组且无候选工况去重；⑤ 无人待机时段仍触发完整前向与决策管线。
+
+据此在 [policies/energy_balanced_v6.py](policies/energy_balanced_v6.py)（SHA-256 `7813122a660d3b7954ffd4049cab1909eeb44407c087c434df26f871a88e72bf`）与 [thermobalance_v6.ipynb](thermobalance_v6.ipynb)（SHA-256 `04071283be9ef9a0355bb7a52dd5e75c3b6d5deaad0bc8a89c8e1f4b8fe2b284`）完成五项加速：① 模块进程内单线程 BLAS 守卫（`threadpoolctl` / `openblas_set_num_threads(1)`，实测在预导入 `numpy` 且 `OPENBLAS_NUM_THREADS=4` 下将线程压至 `1`）+ Cell 1 顶部环境变量锁单线程；② 零拷贝连续 3 成员堆叠 BLAS GEMM；③ 无人待机精确快路径；④ 工况去重与 `_native_action` 缓存；⑤ 关闭冗余 `_pulse`（48 步 Fairbanks 对照 `V6_orig_pulse_off` 最大绝对差 `0.0`）。
+
+### 10.2 速度收益与完整 30+10 复验
+
+| 基准 | V3_Ref | V5_Ref | V6_Orig | Fast V6 (`energy_balanced_v6`) |
+| --- | ---: | ---: | ---: | ---: |
+| 85 区大建筑均值 (`building_train_2/denver_8`, 576 步) | 5.244 ms | 9.647 ms | 10.888 ms | **3.790 ms**（较 V6_Orig `-65.2%`，较 V3 `-27.7%`） |
+| 40 区交错中位 / P95 (`denver_2`, 3 轮) | 3.558 / 4.116 ms | 6.155 / 8.053 ms | 7.263 / 31.842 ms | **6.480 / 7.822 ms**（P95 `-75.4%`） |
+
+完整 40 场 30 天验证（[v6_full_report.md](results/v6_full_report.md)）全面通过且分数略有提升：Train-30 降至 **`0.006624560`**（`0.00662`，较 V5 `-0.202%`、`29/0/1`；较 V3 `-1.452%`、`28/0/2`），Frozen OOD-10 降至 **`0.015418711`**（较 V5 `-0.111%`、`7/0/3`；较 V3 `-1.467%`、`9/0/1`）。Colab 算力消耗 `0.66 CU`（`189.78 → 189.09 CU`），最终确认零残留会话，Mac 本地模拟步数为 `0`。
+
+---
+
+## 11. v7 热容蓄冷与全天神经守卫 MPC（Task 014）
+
+### 11.1 四项正交物理与神经改进（`ThermalStorageNeuralMpcPolicy`）
+
+在 Fast v6 速度架构上针对残余损失解剖（晨间极寒缺口、稳态白天舒适违约、温和热带凌晨无效预冷与制冷分时电价差）设计四项零泄漏模块（[policies/energy_balanced_v7.py](policies/energy_balanced_v7.py)）：
+
+1. **全天解锁 3 成员神经守卫（All-Day Neural Guard）**：将 `COOL_GUARD_FIRST_HOURS` 扩至 `13.0`（保持 `ENABLE_HEAT_GUARD = False`），在 `_refine_arx_choice` 中以联合门控 `arx_ok | ((step_count >= 6) & (prefit_err + prefit_std < 0.06))` 替代过时的 ARX `storage_gate`，并在稳态白天（`elapsed >= 2.0`）先用 `±0.30 K` 快速初筛跳过安全区神经计算，再以真实舒适带边界 `±0.015 K` 保护边界区。该模块单独在 Train-8 取得 **`8/0/0` 全胜（`-0.082%`）** 且 85 区速度反超 Fast V6。
+2. **24 小时峰值气温门控预冷（Peak-Gated Prestart Cooling）**：利用因果 24 小时最高室外温估算 `t_peak = max(weather_history, outside + max(forecast[3:6]))`，在温和热带气候（`t_peak < 306.5 K`，如新加坡）将 05:00 前的预冷推迟至 `05:00`，削减 03:00–04:55 无效 AHU 空转与节假日误启（`singapore_6 -1.559%`），同时在极端沙漠高温（`t_peak >= 306.5 K`，如凤凰城）完整保留 `03:00` 楼板预冷（`phoenix_5` 零回退）。
+3. **精确 Bellman 热容分时电价蓄冷（Exact Bellman Thermal-Mass TOU Storage）**：利用 3.0 K 舒适带、4 小时楼板热容与工作日分时电价跃升（`16¢ → 18¢ → 20¢`）、昼夜通风因子 `Φ` 与高峰风机省电，以相对自由漂移 `t + d` 的精确蓄冷价值 `credit_on = (cool_stored_k * storage_v).sum(axis=1)` 抵扣候选制冷功率代价（`TOU_ETA = 1.08`，其中 RLS `gain` 在分子分母严格消去，首日即免疫增益估计噪声）；存在供暖或任一区 `t + d < 294.7 K` 或未来气温 `≤ 297.0 K` 时自动停用，零冬季误触发、零同时再热回升。
+4. **逐 AHU 因果饥饿门控极寒预启动（Per-AHU Causal Starvation-Gated Arctic Prestart）**：逐 AHU 因果统计晨间高压占比（`p > 350 Pa`, `06:00–10:00`）与晚晨温差缺口（`07:00–10:00`），仅在极寒（`outside <= 264 K`）且组内紧急比例 `>= 50%` 或前日检测到能力不足的 AHU 上启用容量感知缺口上限 `cap_deficit = min(7.5, max(2.5, 10.5 * lift_per_step))`，有效压降极寒场景晨间舒适扣分而不唤醒非饥饿 AHU。
+
+### 11.2 消融选型、证伪记录与 OOD-4 门禁
+
+四阶段 Colab Train-8 消融（[results/v7_ablation](results/v7_ablation)）排除了四项负收益或回退方向：将神经漂移直接替换线性反演 `ref_drift`（`M1 +1.531%`）、激进 `sigma_floor = 0.005` 贝叶斯目标（`M2 +0.117%`）、下调稳态 `kappa`（`M3` 因仿真器按总占用人数而非区域数归一化舒适损失，伤及 `phoenix_5`）及 EOD 锅炉水箱渐放（`TankDrain_TopK +0.043%`，推高泵压差）。
+
+四模块组合冠军 `V7_S3_Combo_Full` 在 Train-8 取得 `0.0121147`（较 Fast V6 `0.0121747` 降低 **`-0.493%`**，`7/0/1`），随后零调参通过配对冻结 OOD-4 泛化门禁：`0.0244119` 对比 `0.0246236`（**`-0.860%`**，`3/0/1`，舒适损失 `-27.5%`）。
+
+### 11.3 两组 30 天完整验收（V3 → V4 → V5 → Fast V6 → V7）
+
+40 场（Train-30 + Frozen OOD-10）各运行 8,640 步，组内每场等权，未舍入比较，平局容差 `1e−10`。[完整逐场报告](results/v7_full_report.md)
+
+| 组别 | V3 | V4 | V5 | Fast V6 | **V7** | Δ 对 Fast V6 | Δ 对 V5 | Δ 对 V3 | 胜/平/负 对 V6 | 对 V5 | 对 V3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| Train-30 | 0.006722163 | 0.006712882 | 0.006637951 | 0.006624560 | **0.006609099** | **-0.233%** | **-0.435%** | **-1.682%** | 26/0/4 | 27/0/3 | **30/0/0** |
+| Frozen OOD-10 | 0.015648208 | 0.015603658 | 0.015435884 | 0.015418711 | **0.015382887** | **-0.232%** | **-0.343%** | **-1.696%** | 7/0/3 | 9/0/1 | **10/0/0** |
+
+- **Train-30**（官方 `score_leaderboard.py` 总分 **`0.00661`**）：舒适损失从 `0.000077266` 降至 **`0.000060718`**（`-21.4%`），同时再热从 `517.3` 降至 **`449.9 kWh`**（`-13.0%`，较 V5 `-93.0%`），最差占用区温差 `5.9160 → 5.9127 K`，平均 AHU 占空比 `41.289% → 40.329%`。
+- **Frozen OOD-10**（相对 Fast V6 降幅 `-0.232%` 与 Train-30 `-0.233%` 几乎完全一致，无过拟合）：舒适损失从 `0.000532756` 降至 **`0.000419567`**（`-21.2%`），同时再热从 `340.1` 降至 **`318.8 kWh`**（`-6.3%`，较 V5 `-95.3%`），最差占用区温差 `10.6363 → 10.5800 K`。
+- **对账与完整性**：345,600 步全部奖励有限、动作合规，奖励与四表计最大对账误差分别为 `4.172e-08` 与 `1.690e-08`。
+
+### 11.4 纯 NumPy 部署、Kaggle 速度门禁与最终提交文件
+
+独立策略 [policies/energy_balanced_v7.py](policies/energy_balanced_v7.py)（`403,501 bytes`，SHA-256 `3b2ac31845823f1981abf96a1f07b45afe19a783c9d5ed779af6f464a6d7aa58`）仅导入标准库与 `numpy`，内嵌权重载荷 SHA-256 `b0d14ff2bd1041445c8d28e01dcafac086eddab7c868932a2a78158c184ec97a`（2 项篡改拒收通过），进程内单线程 BLAS 守卫实测在预导入 `numpy` 下将线程从 `4` 锁至 `1`。Fairbanks 工作日 03:00–06:55 共 48 步对照 `V7_S3_Combo_Full` 最大绝对差为 **`0.0`**（0 离散差异）。[Colab 前置与速度回执](results/energy_balanced_v7_verification/colab_tests.json)
+
+| 速度基准（Colab CPU 同机对照） | V3_Ref | V5_Ref | Fast V6 | **V7 (`energy_balanced_v7`)** |
+| --- | ---: | ---: | ---: | ---: |
+| 85 区大建筑均值 / 中位 / P95 (`building_train_2/denver_8`, 576 步) | 5.575 / 5.378 / 6.621 ms | 10.244 / 9.851 / 12.001 ms | 4.292 / 3.466 / 9.953 ms | **4.291 / 3.440 / 10.771 ms**（较 V3 `-23.0%`，较 V5 `-58.1%`） |
+| 40 区交错中位 / P95 (`denver_2`, 3 轮, 3,744 步逐字节一致) | 3.797 / 4.555 ms | 6.723 / 9.498 ms | 6.970 / 8.750 ms | **8.607 / 11.081 ms**（P95 `< 15 ms`） |
+
+Colab 服务端确认 3 台高内存 CPU，墙钟 `77.18` 分钟，余额 `187.24 → 186.57 CU`（消耗 `0.67 CU`），最终状态 `No active sessions found on server.` 与 `Active assignments: 0`，Mac 本地模拟步数为 `0`。[算力与关闭回执](results/energy_balanced_v7_verification/colab_accounting.json)
+
+| 最终提交文件 | Notebook SHA-256 | Cell 2 / Cell 3 核验 |
+| --- | --- | --- |
+| [thermobalance_v7.ipynb](thermobalance_v7.ipynb) | `d9c98e25b7619633449c42c35054e105deb8bf8704f82d5c5bda7a2c6eef8924` | Cell 1 单线程 BLAS；Cell 2 逐字节一致；Cell 3 继承 `ThermalStorageNeuralMpcPolicy` |
+| [smart-buildings-hot-loop-full-nov14.ipynb](smart-buildings-hot-loop-full-nov14.ipynb) | `d9c98e25b7619633449c42c35054e105deb8bf8704f82d5c5bda7a2c6eef8924` | 同上；原提交本自动备份至 [smart-buildings-hot-loop-full-nov14.20261206_201534.bak.ipynb](notebook_backups/smart-buildings-hot-loop-full-nov14.20261206_201534.bak.ipynb) |
+
+参考基线 [thermobalance_v6.ipynb](thermobalance_v6.ipynb) 与 [thermobalance_v3.ipynb](thermobalance_v3.ipynb) 均保持原样未改动。[V7 注入核验](results/energy_balanced_v7_verification/notebook_sync.json)

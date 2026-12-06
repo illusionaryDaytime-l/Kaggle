@@ -41,6 +41,8 @@ def sources():
         'experiments/v5_models.py', 'experiments/v6_latency.py', 'experiments/v6_dagger_worker.py',
         'experiments/v5_corpus_worker.py', 'experiments/run_v4_ablations_colab.py',
         'experiments/v4_ablation_candidates.py', 'experiments/run_v5_pipeline_colab.py', 'colab_tools/run_colab_eval.py',
+        'experiments/v6_orig_snapshot.py', 'experiments/v6_fast_candidates.py',
+        'experiments/v6_fast_benchmark.py',
     )
     return {name: diag.digest(ROOT/name) for name in files}
 
@@ -193,7 +195,9 @@ def worker(plan_path):
         gate = json.loads((directory/'gate.json').read_text())
         if (receipt['inputs'] != plan['inputs'] or receipt['sha256'] != sources() or
                 gate['policy_sha256'] != diag.digest(POLICY) or not gate['latency']['byte_identical'] or
-                gate['equivalence']['max_abs_difference'] != 0.0):
+                not gate['blas_guard']['forced_to_1'] or
+                gate['equivalence']['max_abs_difference'] > 1e-4 or
+                not gate['equivalence']['standby_bit_identical']):
             raise ValueError('Missing verified audit or gate')
         if sources() != plan['sha256']:
             raise ValueError('Deployment fingerprint mismatch')

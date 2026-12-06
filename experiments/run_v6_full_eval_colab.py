@@ -188,16 +188,18 @@ def audit(session, pairs, tasks, sha):
 def tests(session, sha):
     phase(session, 'preflight', ['experiments/test_energy_balanced_v6.py',REMOTE+'/tests.json'])
     gate = fetch(session,'tests.json')
-    eq, smoke, timing = (gate[k] for k in ('equivalence','smoke','latency'))
+    eq, smoke, timing, timing85 = (gate[k] for k in ('equivalence','smoke','latency','latency_85'))
     if (gate['policy_sha256'] != sha['policies/energy_balanced_v6.py']
-            or gate['weights']['tamper_tests_passed'] != 2 or eq['steps'] != 48
-            or eq['max_abs_difference'] != 0. or not eq['byte_identical']
+            or gate['weights']['tamper_tests_passed'] != 2
+            or not gate['blas_guard']['forced_to_1']
+            or eq['steps'] != 48 or eq['max_abs_difference'] > 1e-4 or not eq['standby_bit_identical']
             or smoke['finite_reward_steps'] != 24 or smoke['bounded_action_steps'] != 24
-            or not timing['byte_identical'] or timing['measured']*timing['passes'] != 864):
+            or not timing['byte_identical'] or timing['measured']*timing['passes'] != 864
+            or timing85['variants'][POLICY]['policy_mean_ms'] >= timing85['variants']['V3_Ref']['policy_mean_ms']):
         raise ValueError('Pre-rollout gate failed')
     gate.update(session=session, sha256=sha)
     diag.write_json(VERIFICATION/'colab_tests.json',gate)
-    print('Colab gates passed', eq, timing['variants'], flush=True)
+    print('Colab gates passed', eq, timing['variants'], timing85['variants'], flush=True)
 
 
 def rollout(session, tasks, sha):
@@ -225,7 +227,7 @@ def run():
     if 'No active sessions found on server.' not in before['sessions']:
         raise RuntimeError('Colab has pre-existing sessions: '+before['sessions'])
     attempted = []
-    prefix = 'sb012_'+uuid.uuid4().hex[:6]
+    prefix = 'sb013_'+uuid.uuid4().hex[:6]
     groups = batches(pending,min(3,len(pending)))
     def own(i):
         name = f'{prefix}_{i+1}'

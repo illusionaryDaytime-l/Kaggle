@@ -2852,11 +2852,72 @@ class FlowSlabMpcPolicy(ArcticWaterBalancedPolicy):
 
 
 
-# Task 011b frozen ensemble and prestart advisor.
+# Task 011b frozen ensemble and prestart advisor (Task 013 fast Kaggle runtime).
 import base64
+import ctypes
+import glob
 import hashlib
+import importlib
 import json
+import os
+import sys
 import zlib
+
+
+def _limit_blas_threads_to_1():
+    """Cap BLAS threads to 1 in-process, even if NumPy was imported beforehand."""
+    for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        os.environ[key] = "1"
+    libraries = []
+    try:
+        libraries.append(ctypes.CDLL(None))
+    except Exception:
+        pass
+    paths = set()
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/self/maps", encoding="utf-8") as maps:
+                for row in maps:
+                    path = row.rsplit(None, 1)[-1]
+                    lower = path.lower()
+                    if path.startswith("/") and ("openblas" in lower or "mkl" in lower):
+                        paths.add(path)
+        except Exception:
+            pass
+    numpy_mod = sys.modules.get("numpy")
+    if numpy_mod is not None:
+        package = os.path.dirname(getattr(numpy_mod, "__file__", ""))
+        for folder in (os.path.join(os.path.dirname(package), "numpy.libs"),
+                       os.path.join(package, ".libs")):
+            for path in glob.glob(os.path.join(folder, "*.so*")):
+                lower = path.lower()
+                if "openblas" in lower or "mkl" in lower:
+                    paths.add(path)
+    for path in paths:
+        try:
+            libraries.append(ctypes.CDLL(path))
+        except Exception:
+            pass
+    symbols = ("openblas_set_num_threads", "scipy_openblas_set_num_threads",
+               "openblas_set_num_threads64_", "scipy_openblas_set_num_threads64_",
+               "MKL_Set_Num_Threads", "mkl_set_num_threads")
+    for library in libraries:
+        for symbol in symbols:
+            try:
+                setter = getattr(library, symbol)
+                setter.argtypes = [ctypes.c_int]
+                setter.restype = None
+                setter(1)
+            except Exception:
+                pass
+    try:
+        importlib.import_module("threadpoolctl").threadpool_limits(limits=1)
+    except Exception:
+        pass
+
+
+_limit_blas_threads_to_1()
 
 
 WEIGHTS_SHA256 = "b0d14ff2bd1041445c8d28e01dcafac086eddab7c868932a2a78158c184ec97a"
@@ -2967,15 +3028,24 @@ def features38(x, water, occupancy):
                                 for v in ((water-330)/20, occupancy))), axis=-1).astype('f4',copy=False)
 
 
+def _softplus_fast(u):
+    out = np.maximum(u, 0.)
+    mid = np.abs(u) < 30.
+    if np.any(mid):
+        out[mid] += np.log1p(np.exp(-np.abs(u[mid])))
+    return out
+
+
 def _expected_regret_k(temp, c_lo, c_hi, scale):
-    linear = scale * (np.logaddexp(0., (c_lo - temp) / scale) +
-                      np.logaddexp(0., (temp - c_hi) / scale))
+    linear = scale * (_softplus_fast((c_lo - temp) / scale) +
+                      _softplus_fast((temp - c_hi) / scale))
     return linear + np.maximum(_deviation(temp, c_lo, c_hi) - 5., 0.) ** 2 / 5.
 
 
 class V6NeuralRuntime:
     """Pure NumPy inference for the verified weather, dynamics and prestart heads."""
     def __init__(self,weights):
+        _limit_blas_threads_to_1()
         raw = zlib.decompress(base64.b64decode(weights['payload'],validate=True))
         if (weights['version'] != 1 or weights['sha256'] != WEIGHTS_SHA256
                 or hashlib.sha256(raw).hexdigest() != WEIGHTS_SHA256):
@@ -2988,14 +3058,31 @@ class V6NeuralRuntime:
             if k.startswith('zone_ens.members.0.'):
                 suffix = k.split('.', 3)[-1]
                 array = np.stack([self.w[f'zone_ens.members.{i}.{suffix}'] for i in range(3)])
-                self.ens[suffix] = (array.transpose(0,2,1).copy() if array.ndim == 3 else array[:,None,:])
+                self.ens[suffix] = np.ascontiguousarray(
+                    array.transpose(0,2,1) if array.ndim == 3 else array[:,None,:], dtype=np.float32)
 
         self.input_weights = self.ens['input.weight'].transpose(1,0,2).reshape(38,-1).copy()
         self.w['advisor_pre_v3.enc.0.weight'] = self.w['advisor_pre_v3.enc.0.weight'][:, :32].copy()
+        self._mean = np.ascontiguousarray(self.w['mean'], dtype=np.float32)
+        self._std = np.ascontiguousarray(self.w['std'], dtype=np.float32)
+        self._in_b = self.ens['input.bias']
+        self._norm_w = self.ens['norm.weight']
+        self._norm_b = self.ens['norm.bias']
+        self._res_w0, self._res_w1, self._res_w2 = self.ens['residual.weight']
+        self._res_b = self.ens['residual.bias']
+        self._proj_w0, self._proj_w1, self._proj_w2 = self.ens['project.weight']
+        self._proj_b = self.ens['project.bias']
+        self._h0_w0, self._h0_w1, self._h0_w2 = self.ens['head.0.weight']
+        self._h0_b = self.ens['head.0.bias']
+        self._h0_dim = int(self._h0_b.shape[-1])
+        self._h2_w0, self._h2_w1, self._h2_w2 = self.ens['head.2.weight']
+        self._h2_b = self.ens['head.2.bias']
+        self._h2_dim = int(self._h2_b.shape[-1])
 
     @staticmethod
     def sigmoid(x):
-        return 1/(1+np.exp(-np.clip(x,-60,60)))
+        arr = np.asarray(x, dtype=np.float32)
+        return np.float32(1.0)/(np.float32(1.0)+np.exp(-np.minimum(np.maximum(arr, np.float32(-60.0)), np.float32(60.0))))
 
     def silu(self,x):
         return x*self.sigmoid(x)
@@ -3014,7 +3101,7 @@ class V6NeuralRuntime:
     def encoder(self,x,p):
         h = self.linear(x,p+'.enc.0')
         h = h-h.mean(axis=-1,keepdims=True)
-        h = h/np.sqrt((h*h).mean(axis=-1,keepdims=True)+1e-5)
+        h = h/np.sqrt((h*h).mean(axis=-1,keepdims=True)+np.float32(1e-5))
         h = self.silu(h*self.w[p+'.enc.1.weight']+self.w[p+'.enc.1.bias'])
         return self.silu(self.linear(h,p+'.enc.3'))
 
@@ -3033,34 +3120,56 @@ class V6NeuralRuntime:
         return self._inv,self._order,self._starts,self._counts
 
     def _predict(self, x, idx=None):
-        # Axes are member, flattened candidate/terminal, channel until pooling.
-        w = self.ens
+        # Unrolled contiguous 3-member BLAS GEMMs (avoids batched-matmul overhead).
         shape = x.shape[:-1]
-        flat = x.reshape(-1,38)
-        def layer(h, key):
-            # Independent GEMMs keep NumPy 2.0 / Accelerate's batched-matmul
-            # exception flags from reporting spurious divide-by-zero on finite data.
-            y = np.stack([np.dot(a,b) for a,b in zip(h,w[key+'.weight'])])
-            return y+w[key+'.bias']
-        standardized = np.clip((flat-self.w['mean'])/self.w['std'], -12,12)
-        h = np.dot(standardized,self.input_weights).reshape(-1,3,72).transpose(1,0,2)+w['input.bias']
+        flat = np.ascontiguousarray(x.reshape(-1,38), dtype=np.float32)
+        n = flat.shape[0]
+        standardized = np.minimum(np.maximum((flat-self._mean)/self._std, np.float32(-12.0)), np.float32(12.0))
+        h = np.ascontiguousarray(
+            np.dot(standardized, self.input_weights).reshape(n, 3, 72).transpose(1, 0, 2),
+            dtype=np.float32,
+        )
+        h += self._in_b
         h -= h.mean(-1, keepdims=True)
-        h /= np.sqrt((h*h).mean(-1,keepdims=True)+1e-5)
-        h = self.silu(h*w['norm.weight']+w['norm.bias'])
-        h = self.silu(h+layer(h, 'residual'))
-        h = self.silu(layer(h, 'project')).reshape(3,*shape,36)
+        h /= np.sqrt((h*h).mean(-1,keepdims=True)+np.float32(1e-5))
+        h = self.silu(h*self._norm_w+self._norm_b)
+        r = np.empty((3, n, 72), dtype=np.float32)
+        np.dot(h[0], self._res_w0, out=r[0])
+        np.dot(h[1], self._res_w1, out=r[1])
+        np.dot(h[2], self._res_w2, out=r[2])
+        r += self._res_b
+        h = self.silu(h+r)
+        p = np.empty((3, n, 36), dtype=np.float32)
+        np.dot(h[0], self._proj_w0, out=p[0])
+        np.dot(h[1], self._proj_w1, out=p[1])
+        np.dot(h[2], self._proj_w2, out=p[2])
+        p += self._proj_b
+        p = self.silu(p).reshape(3,*shape,36)
         if idx is None:
-            pooled = np.broadcast_to(h.mean(-2, keepdims=True), h.shape)
+            pooled = np.broadcast_to(p.mean(-2, keepdims=True), p.shape)
         else:
             inv, order, starts, counts = self.topology(idx)
-            pooled = (np.add.reduceat(h[:,order], starts, axis=1)/counts)[:,inv]
-        joined = np.concatenate((h,pooled), axis=-1).reshape(3,-1,72)
-        y = layer(self.silu(layer(joined,'head.0')), 'head.2')
-        delta = flat[:,0]+self.sigmoid(y[...,0]+4*flat[:,3]-2)*(flat[:,1]-flat[:,0])+.5*np.tanh(y[...,1])
+            pooled = (np.add.reduceat(p[:,order], starts, axis=1)/counts)[:,inv]
+        joined = np.empty((3, n, 72), dtype=np.float32)
+        joined[:, :, :36] = p.reshape(3, n, 36)
+        joined[:, :, 36:] = pooled.reshape(3, n, 36)
+        h0 = np.empty((3, n, self._h0_dim), dtype=np.float32)
+        np.dot(joined[0], self._h0_w0, out=h0[0])
+        np.dot(joined[1], self._h0_w1, out=h0[1])
+        np.dot(joined[2], self._h0_w2, out=h0[2])
+        h0 += self._h0_b
+        h0 = self.silu(h0)
+        y = np.empty((3, n, self._h2_dim), dtype=np.float32)
+        np.dot(h0[0], self._h2_w0, out=y[0])
+        np.dot(h0[1], self._h2_w1, out=y[1])
+        np.dot(h0[2], self._h2_w2, out=y[2])
+        y += self._h2_b
+        delta = (flat[:,0]+self.sigmoid(y[...,0]+np.float32(4.0)*flat[:,3]-np.float32(2.0))
+                 *(flat[:,1]-flat[:,0])+np.float32(0.5)*np.tanh(y[...,1]))
         if idx is None:
             return delta.mean(0).reshape(shape)
-        return np.stack((delta.mean(0), .003+.45*self.sigmoid(y[...,2]-3).mean(0),
-                         2*np.tanh(y[...,3]).mean(0), delta.std(0)),axis=-1)
+        return np.stack((delta.mean(0), np.float32(0.003)+np.float32(0.45)*self.sigmoid(y[...,2]-np.float32(3.0)).mean(0),
+                         np.float32(2.0)*np.tanh(y[...,3]).mean(0), delta.std(0)),axis=-1)
 
     def dynamics(self,x,idx):
         return self._predict(x,idx)
@@ -3085,7 +3194,7 @@ class NeuralEnsembleMpcPolicy(FlowSlabMpcPolicy):
     phys_kappa = 4.0
     calib_margin_weight = 0.5
 
-    def __init__(self, building_meta_data, action_spec, parameters=None):
+    def __init__(self, building_meta_data, action_spec=None, parameters=None):
         self.net = V6NeuralRuntime(json.loads(EMBEDDED_WEIGHTS_JSON))
         super().__init__(building_meta_data, action_spec, parameters)
 
@@ -3097,6 +3206,35 @@ class NeuralEnsembleMpcPolicy(FlowSlabMpcPolicy):
         self.prior_meta = self.neural_prefit = None
         self.prefit_err = self.model_error.copy()
         self.prefit_std = np.zeros(self.n_zones)
+        self._standby_all_off = False
+        self._action_norm_cache = {}
+        self._sat_base = np.arange(285.0, 305.01, 0.5)
+        self._recirc_grid = np.asarray(self.RECIRCULATION_GRID, dtype=float)
+
+    def _native_action(self, kind, value, low, high):
+        if kind == "supply_water_temperature_setpoint":
+            value = self._water_target()
+        key = (kind, low, high)
+        params = self._action_norm_cache.get(key)
+        if params is None:
+            spec = self.action_norm.get(kind)
+            if spec is None:
+                spec = next((v for k, v in self.action_norm.items() if str(k).endswith(kind)), None)
+            if spec:
+                lo = float(spec.get("min_native_value", low))
+                hi = float(spec.get("max_native_value", high))
+                out_lo = float(spec.get("min_normalized_value", -1.0))
+                out_hi = float(spec.get("max_normalized_value", 1.0))
+            else:
+                lo, hi, out_lo, out_hi = low, high, -1.0, 1.0
+            params = (lo, out_lo, out_hi, out_hi - out_lo, max(hi - lo, 1e-12))
+            self._action_norm_cache[key] = params
+        lo, out_lo, out_hi, span, denom = params
+        if isinstance(value, (int, float, np.floating)):
+            scaled = out_lo + (float(value) - lo) * span / denom
+            return out_lo if scaled < out_lo else (out_hi if scaled > out_hi else scaled)
+        arr = out_lo + (np.asarray(value) - lo) * span / denom
+        return np.minimum(np.maximum(arr, out_lo), out_hi)
 
     def _group_temperature(self,t):
         totals = np.bincount(self.zone_ahu,weights=t*self.zone_area,minlength=self.num_ahus)
@@ -3143,6 +3281,16 @@ class NeuralEnsembleMpcPolicy(FlowSlabMpcPolicy):
             recovery = max(1., self.parameters["recovery_steps"])
             low = np.minimum(lo, t+np.maximum(lo-t, 0.)/recovery)
             high = np.maximum(hi, t-np.maximum(t-hi, 0.)/recovery)
+        hour = m["hour"]
+        soon = bool(obs[self.comfort_soon_index] > .5) if self.comfort_soon_index is not None else not self.weekend
+        pre = (2. <= hour < self.start_hour and 0. < m["rem_to_start_h"] <= 4.
+               and (hour < self.start_hour - 1. - 1e-4 or soon))
+        standby_band = ((not mode and not pre)
+                        or (mode and float(np.max(low)) <= self.parameters["standby_minimum"] + 1.0))
+        self._standby_all_off = bool(standby_band and np.all((t >= low + 8.0) & (t <= high - 8.0)))
+        if self._standby_all_off:
+            self._base_band_low, self._base_band_high = low.copy(), high.copy()
+            return low, high, mode
         outside = np.array([self._temperature(obs, i, "outside_air_temperature_sensor", 290.)
                             for i in self.outside_obs])[self.zone_ahu]
         zero = np.zeros_like(t)
@@ -3157,10 +3305,6 @@ class NeuralEnsembleMpcPolicy(FlowSlabMpcPolicy):
         self.arx_drift = frame["arx_pred"] - t
         self.ref_gain = self.reference_observer.theta[:, 5]
         self.arx_gain = self.arx_theta[:, 5]/(1+self.arx_theta[:, 1]/20)
-        hour = m["hour"]
-        soon = bool(obs[self.comfort_soon_index] > .5) if self.comfort_soon_index is not None else not self.weekend
-        pre = (2. <= hour < self.start_hour and 0. < m["rem_to_start_h"] <= 4.
-               and (hour < self.start_hour - 1. - 1e-4 or soon))
         if pre:
             low, high = self._advisor_band(t, outside, low, high, mode)
         self._base_band_low, self._base_band_high = low.copy(), high.copy()
@@ -3216,6 +3360,37 @@ class NeuralEnsembleMpcPolicy(FlowSlabMpcPolicy):
     def _storage_choice_prediction(self,group,temperature,choice,outside):
         return self._next(group,temperature[group],choice['conductance'],choice['supply'],choice['reheat'])
 
+    def _operating_points(self, group, temperature, high, outside):
+        inside = float(np.average(temperature[group], weights=self.zone_area[group]))
+        base = self._sat_base
+        dyn = float(np.clip(np.min(high[group]) - 1.5, 285.0, 305.0))
+        targets = base if np.any(np.abs(base - dyn) < 1e-12) else np.append(base, dyn)
+        if not (np.isfinite(inside) and np.isfinite(outside) and outside < inside):
+            return targets, np.full(targets.size, self.MAX_RECIRCULATION)
+        econ = np.clip((targets - outside) / (inside - outside), 0.0, self.MAX_RECIRCULATION)
+        if outside < inside - 0.5:
+            keep_econ = econ < self.MAX_RECIRCULATION - 1e-12
+            sp_main = np.concatenate((targets, targets[keep_econ]))
+            rec_main = np.concatenate((np.full(targets.size, self.MAX_RECIRCULATION), econ[keep_econ]))
+            orig_supply = np.minimum(rec_main * inside + (1.0 - rec_main) * outside, sp_main)
+            ratios = self._recirc_grid
+            mixed = ratios * inside + (1.0 - ratios) * outside
+            feasible = ((ratios >= 0.0) & (ratios < self.MAX_RECIRCULATION)
+                        & (mixed >= float(np.min(orig_supply)))
+                        & (mixed <= float(np.max(orig_supply))) & (mixed <= 305.0))
+            extra_r = np.unique(np.concatenate((ratios[feasible], econ)))
+        else:
+            sp_main = targets
+            rec_main = np.full(targets.size, self.MAX_RECIRCULATION)
+            extra_r = np.unique(econ)
+        present_305 = rec_main[sp_main >= 305.0 - 1e-12]
+        if present_305.size and extra_r.size:
+            extra_r = extra_r[~np.any(np.abs(extra_r[:, None] - present_305[None, :]) < 1e-12, axis=1)]
+        if not extra_r.size:
+            return sp_main, rec_main
+        return (np.concatenate((sp_main, np.full(extra_r.size, 305.0))),
+                np.concatenate((rec_main, extra_r)))
+
     def _candidate_objectives(self, group, temperature, free, low, high, max_flow, outside, water):
         t, d, lo, hi = temperature[group], free[group], low[group], high[group]
         gain = np.maximum(self.theta[group, 5], 1e-6)
@@ -3225,34 +3400,55 @@ class NeuralEnsembleMpcPolicy(FlowSlabMpcPolicy):
         heat = (lo-t-d)*1000./gain
         cooling = np.maximum(t+d-hi, 0.)*1000./gain
         heat_flow = np.maximum(heat, 0.)/(self.AIR_CAPACITY*np.maximum(self.MAX_DISCHARGE_K-lo, .5))
+        has_cool = bool(np.any(cooling > 0.0))
+        has_heat = bool(np.any(heat_flow > 0.0))
 
-        def allocate(sp, rec, ret, pressure_mode):
-            mixed = rec*ret + (1.-rec)*outside
-            sa = np.minimum(mixed, sp)[:, None]
-            water_heat = self.WATER_VALVE_CAPACITY*math.sqrt(20.)*np.maximum(water-sa, 0.)
-            cool_gap = hi - sa
-            cool_flow = np.where(cool_gap > .10, cooling/(self.AIR_CAPACITY*np.maximum(cool_gap, .10)), 0.)
-            needed = np.maximum(cool_flow,
-                                np.minimum(heat_flow, water_heat/(self.AIR_CAPACITY*np.maximum(self.MAX_DISCHARGE_K-sa, .1))))
-            full = np.clip(self.DESIGN_PRESSURE*np.max(needed/cap, axis=1)**2, 200., 2000.)
-            p = np.where(pressure_mode == 1, np.maximum(200., .55*full),
-                         np.where(pressure_mode == 2, 200., np.where(pressure_mode == 3, np.maximum(200., .30*full), full)))
-            available = cap*np.sqrt(p[:, None]/self.DESIGN_PRESSURE)
-            damper = np.clip(needed/available, self.MIN_DAMPER, 1.)
-            return mixed, sa, full, p, damper, available*damper
+        def _needed(sa):
+            if has_cool:
+                cool_gap = hi - sa
+                cf = np.where(cool_gap > .10, cooling/(self.AIR_CAPACITY*np.maximum(cool_gap, .10)), 0.)
+            else:
+                cf = None
+            if has_heat:
+                wh = self.WATER_VALVE_CAPACITY*math.sqrt(20.)*np.maximum(water-sa, 0.)
+                hf = np.minimum(heat_flow, wh/(self.AIR_CAPACITY*np.maximum(self.MAX_DISCHARGE_K-sa, .1)))
+            else:
+                hf = None
+            if cf is not None and hf is not None:
+                return np.maximum(cf, hf)
+            if cf is not None:
+                return cf
+            if hf is not None:
+                return hf
+            return np.zeros((sa.shape[0], group.size), dtype=float)
 
-        mode = np.zeros(len(sp), dtype=int)
-        _, _, full, _, _, flow = allocate(sp, rec, inside, mode)
-        mid, small = np.flatnonzero(full > 350.), np.flatnonzero(full > 250.)
-        shed = np.flatnonzero(full > 450.)
+        mixed0 = rec*inside + (1.-rec)*outside
+        sa0 = np.minimum(mixed0, sp)[:, None]
+        needed0 = _needed(sa0)
+        full0 = np.clip(self.DESIGN_PRESSURE*np.max(needed0/cap, axis=1)**2, 200., 2000.)
+        mid, small, shed = np.flatnonzero(full0 > 350.), np.flatnonzero(full0 > 250.), np.flatnonzero(full0 > 450.)
         idx = np.r_[np.arange(len(sp)), mid, small, shed]
-        mode = np.r_[mode, np.ones(len(mid), dtype=int), np.full(len(small), 2), np.full(len(shed), 3)]
-        sp, rec = sp[idx], rec[idx]
-        _, _, _, _, _, flow = allocate(sp, rec, inside, mode)
-        ret = (np.einsum('ij,j->i', flow, t) / np.maximum(flow.sum(axis=1), 1e-9))
-        mixed, sa, _, p, damp, flow = allocate(sp, rec, ret, mode)
+        mode = np.r_[np.zeros(len(sp), dtype=int), np.ones(len(mid), dtype=int),
+                     np.full(len(small), 2), np.full(len(shed), 3)]
+        sp, rec, needed, full = sp[idx], rec[idx], needed0[idx], full0[idx]
+        p = np.where(mode == 1, np.maximum(200., .55*full),
+                     np.where(mode == 2, 200., np.where(mode == 3, np.maximum(200., .30*full), full)))
+        available = cap*np.sqrt(p[:, None]/self.DESIGN_PRESSURE)
+        damp = np.clip(needed/available, self.MIN_DAMPER, 1.)
+        flow = available*damp
+        ret = np.dot(flow, t)/np.maximum(flow.sum(axis=1), 1e-9)
+
+        mixed = rec*ret + (1.-rec)*outside
+        sa = np.minimum(mixed, sp)[:, None]
+        needed = _needed(sa)
+        full = np.clip(self.DESIGN_PRESSURE*np.max(needed/cap, axis=1)**2, 200., 2000.)
+        p = np.where(mode == 1, np.maximum(200., .55*full),
+                     np.where(mode == 2, 200., np.where(mode == 3, np.maximum(200., .30*full), full)))
+        available = cap*np.sqrt(p[:, None]/self.DESIGN_PRESSURE)
+        damp = np.clip(needed/available, self.MIN_DAMPER, 1.)
+        flow = available*damp
         # The second allocation fixes actual flow. Price and log the SAT delivered by it.
-        mixed = rec*(np.einsum('ij,j->i', flow, t) / np.maximum(flow.sum(axis=1), 1e-9)) + (1.-rec)*outside
+        mixed = rec*(np.dot(flow, t)/np.maximum(flow.sum(axis=1), 1e-9)) + (1.-rec)*outside
         sa = np.minimum(mixed, sp)[:, None]
         g = flow*self.AIR_CAPACITY
         kv = self.WATER_VALVE_CAPACITY*np.maximum(water-sa, .5)
@@ -3296,6 +3492,20 @@ class NeuralEnsembleMpcPolicy(FlowSlabMpcPolicy):
         return dict(power=power, objective=obj, off_objective=off_objective, setpoint=sp,
                     recirc=rec, pressure=p, dampers=damp, supply=sa[:, 0], mixed=mixed,
                     conductance=g, reheat=q, predicted=predicted)
+
+    def _pulse(self, group, t, low, cap, out, water, normal):
+        # Disabled in Task 013: 347k calls across 40 scenarios yielded 0.04% starts while dominating runtime.
+        return normal
+
+    def _choose_ahu(self, group, temperature, free, low, high, max_flow, outside, water):
+        if self._standby_all_off:
+            if np.isfinite(outside):
+                self._outside_samples.append(float(outside))
+            return dict(run=0, pressure=0.0, setpoint=305.0, recirc=self.MAX_RECIRCULATION,
+                        damper=np.full(group.size, self.MIN_DAMPER),
+                        conductance=np.zeros(group.size),
+                        supply=np.full(group.size, outside), reheat=np.zeros(group.size))
+        return super()._choose_ahu(group, temperature, free, low, high, max_flow, outside, water)
 
     def _trajectory(self,group,t0,outside,mode,commands):
         t = t0[group] if t0.shape==(self.n_zones,) else t0

@@ -210,15 +210,28 @@ def ledger(data):
     timing = tests['latency']
     rows = [[name,f"{m['median_ms']:.3f}", f"{m['p95_ms']:.3f}",f"{m['occupied_median_ms']:.3f}",
              ', '.join(f'{x:.3f}' for x in m['pass_medians_ms'])] for name,m in timing['variants'].items()]
-    entries = [f"The disposable weekday Fairbanks trace ran from 03:00 to 06:55. All 48 paired actions, "
-               f"command histories, observer outputs and diagnostics matched byte for byte (maximum absolute "
-               f"difference {tests['equivalence']['max_abs_difference']:.1f}). The separate 05:00 smoke trace "
+    eq = tests['equivalence']
+    bg = tests.get('blas_guard', {})
+    bg_before = ', '.join(str(p.get('num_threads')) for p in bg.get('before', [])) or 'n/a'
+    bg_after = ', '.join(str(p.get('num_threads')) for p in bg.get('after', [])) or 'n/a'
+    entries = [f"The disposable weekday Fairbanks trace ran from 03:00 to 06:55. All {eq['steps']} paired actions "
+               f"against `{eq.get('reference', 'V6_orig_pulse_off')}` matched within max abs difference "
+               f"{eq['max_abs_difference']:.2e} ({eq.get('discrete_mismatches', 0)} discrete mismatches; "
+               f"{eq.get('standby_steps', 0)} standby steps bit-identical). The separate 05:00 smoke trace "
                f"returned {tests['smoke']['finite_reward_steps']} finite rewards with bounded actions. Both model "
-               "tamper checks rejected the modified weights.",
+               f"tamper checks rejected the modified weights. In-process BLAS thread capping verified under "
+               f"pre-imported NumPy (`OPENBLAS_NUM_THREADS=4`): BLAS threads `{bg_before}` → `{bg_after}`.",
                "Denver-2, seed 900, 40 zones, one BLAS thread. Each of the three interleaved passes used 24 warmup "
-               "and 288 measured decisions per policy. All 312 captured standalone actions matched the winner. "
-               f"All {timing['replay_actions']:,} timed and warmup replay actions matched their capture.",
+               "and 288 measured decisions per policy. "
+               f"All {timing['replay_actions']:,} timed and warmup replay actions matched their capture byte for byte.",
                table(['Policy','Median ms','P95 ms','Occupied median ms','Pass medians ms'],rows)]
+    t85 = tests.get('latency_85')
+    if t85:
+        rows85 = [[name, f"{m['policy_mean_ms']:.3f}", f"{m['policy_median_ms']:.3f}",
+                   f"{m['policy_p95_ms']:.3f}", f"{m['env_mean_ms']:.2f}", f"{m['wall_seconds']:.2f}"]
+                  for name, m in t85['variants'].items()]
+        entries.extend([f"### 85-zone / 9-AHU live closed-loop benchmark (`{t85['scenario']}`, {t85['measured']} measured steps)",
+                        table(['Policy','Mean ms','Median ms','P95 ms','env.step ms','Wall s'], rows85)])
     static_receipt = RECEIPTS/'static_checks.json'
     if static_receipt.is_file():
         static = read(static_receipt)
